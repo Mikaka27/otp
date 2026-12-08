@@ -86,3 +86,45 @@ ERL_NIF_TERM raise_exception(ErlNifEnv* env, ERL_NIF_TERM id, int arg_num, char*
 
     return enif_raise_exception(env, exception);
 }
+
+/* Tries to lock mutex mtx, returns:
+ * atom_ok if successful
+ * Something else if function will be rescheduled or some other error
+ * in such case caller MUST return whatever was returned as described here:
+ * https://www.erlang.org/doc/apps/erts/erl_nif.html#enif_schedule_nif
+ * 
+ * This function requires valid ErlNifTime to be present as the last argv
+ */
+ERL_NIF_TERM lock_or_reschedule(ErlNifEnv *env, ErlNifMutex *mtx, ErlNifSInt64 timeout,
+                                const char *fun_name, ERL_NIF_TERM (*fp)(ErlNifEnv *, int, const ERL_NIF_TERM[]),
+                                int argc, const ERL_NIF_TERM argv[])
+{
+    int flags;
+    ErlNifTime start_time;
+
+    ASSERT(argc > 0);
+
+    switch (enif_thread_type())
+    {
+    case ERL_NIF_THR_NORMAL_SCHEDULER:
+        if (!enif_get_int64(env, argv[argc - 1], &start_time))
+            return EXCP_ERROR(env, "Bad start time");
+
+        if (enif_mutex_trylock(mtx) == 0)
+            return atom_ok; // Locked
+        else if ((enif_monotonic_time(ERL_NIF_USEC) - start_time) < timeout)
+        {
+            enif_consume_timeslice(env, 100);
+            flags = 0; // There is enough time to retry on normal scheduler
+        }
+        else
+            flags = ERL_NIF_DIRTY_JOB_CPU_BOUND; // Not enough time left, retry on dirty scheduler
+
+        return enif_schedule_nif(env, fun_name, flags, fp, argc, argv);
+    case ERL_NIF_THR_DIRTY_CPU_SCHEDULER:
+        enif_mutex_lock(mtx);
+        return atom_ok;
+    default:
+        return EXCP_ERROR(env, "Not supported on this thread type.");
+    }
+}

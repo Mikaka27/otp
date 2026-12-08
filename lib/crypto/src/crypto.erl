@@ -1198,8 +1198,9 @@ Uses the [3-tuple style](`m:crypto#error_3tup`) for error handling.
                           Data :: iodata(),
                           Mac :: binary().
 
-mac(Type, SubType, Key0, Data) ->
+mac(Type, SubType, Key0, Data0) ->
     Key = iolist_to_binary(Key0),
+    Data = iolist_to_binary(Data0),
     ?nif_call(mac_nif(Type, alias(SubType,Key), Key, Data)).
 
 
@@ -1271,7 +1272,7 @@ Uses the [3-tuple style](`m:crypto#error_3tup`) for error handling.
                           when Key :: iodata(),
                                State :: mac_state() .
 mac_init(poly1305, Key) ->
-    ?nif_call(mac_init_nif(poly1305, undefined, Key)).
+    ?nif_call(mac_init_nif(poly1305, undefined, iolist_to_binary(Key))).
 
 
 -doc """
@@ -1336,7 +1337,7 @@ Uses the [3-tuple style](`m:crypto#error_3tup`) for error handling.
                           State0 :: mac_state(),
                           State :: mac_state().
 mac_update(Ref, Data) ->
-    ?nif_call(mac_update_nif(Ref, Data)).
+    ?nif_call(mac_update_nif(Ref, iolist_to_binary(Data))).
 
 
 
