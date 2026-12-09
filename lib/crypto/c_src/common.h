@@ -52,4 +52,11 @@ ERL_NIF_TERM raise_exception(ErlNifEnv* env, ERL_NIF_TERM id, int arg_num, char*
 
 #define assign_goto(Var, Goto, CALL) {Var = (CALL); goto Goto;}
 
+#define LOCK_TIMEOUT_USEC 2000
+#define LOCK_START_TIME(Env) enif_make_int64(Env, enif_monotonic_time(ERL_NIF_USEC))
+
+ERL_NIF_TERM lock_or_reschedule(ErlNifEnv *env, ErlNifMutex *mtx, ErlNifSInt64 timeout,
+                                const char *fun_name, ERL_NIF_TERM (*fp)(ErlNifEnv *, int, const ERL_NIF_TERM[]),
+                                int argc, const ERL_NIF_TERM argv[]);
+
 #endif /* E_COMMON_H__ */

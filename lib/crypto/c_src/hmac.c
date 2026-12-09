@@ -89,7 +89,7 @@ ERL_NIF_TERM hmac_init_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 
     if ((digp = get_digest_type(argv[1])) == NULL)
         goto bad_arg;
-    if (!enif_inspect_iolist_as_binary(env, argv[2], &key))
+    if (!enif_inspect_binary(env, argv[2], &key))
         goto bad_arg;
     if (key.size > INT_MAX)
         goto bad_arg;
@@ -144,7 +144,7 @@ ERL_NIF_TERM hmac_update_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]
 
     if (!enif_get_resource(env, argv[0], (ErlNifResourceType*)hmac_context_rtype, (void**)&obj))
         goto bad_arg;
-    if (!enif_inspect_iolist_as_binary(env, argv[1], &data))
+    if (!enif_inspect_binary(env, argv[1], &data))
         goto bad_arg;
 
     enif_mutex_lock(obj->mtx);
