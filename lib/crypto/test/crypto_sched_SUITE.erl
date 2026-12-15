@@ -41,6 +41,8 @@
          mac_specs/0,
          mac_concurrent_specs/0]).
 
+-export([bg_mac_update/2]).
+
 -record(spec, {name, %% Name of the test
                setup, %% {M, F, A}, fun() -> {M, F, A} or list with any of previous or fun(S) -> {M, F, A}
                test, %% Actual test {M, F, A}, fun(S) -> {M, F, A} or fun(S, I) -> {M, F, A}
@@ -461,15 +463,24 @@ mac_specs() ->
 
 mac_concurrent_specs() ->
     lists:append([[
-                   #spec{name = fmt("mac_update(~w/~w) vs dirty mac_update", [T, Sub]),
+                   #spec{name = fmt("mac_update(~w/~w) vs concurrent mac_update", [T, Sub]),
                          setup = {crypto, mac_init, [T, Sub, Key]},
                          test = fun(S) -> {crypto, mac_update, [S, ?SMALL]} end,
                          background = fun(S) -> {crypto, mac_update, [S, ?HUGE]} end},
-                   #spec{name = fmt("mac_final(~w/~w) vs dirty mac_update", [T, Sub]),
+                   #spec{name = fmt("mac_final(~w/~w) vs concurrent mac_update", [T, Sub]),
                          setup = [[{crypto, mac_init, [T, Sub, Key]}] || _ <- lists:seq(1, ?CALLS)],
                          test = fun(S, I) -> {crypto, mac_final, [lists:nth(I, S)]} end,
-                         background = fun(S, I) -> {crypto, mac_update, [lists:nth(I, S), ?HUGE]} end}]
+                         background = fun(S, I) -> {?MODULE, bg_mac_update, [lists:nth(I, S), ?HUGE]} end}]
                   || {T, Sub, Key} <- mac_targets()]).
+
+%% A concurrent mac_final/1 may finalize the state between chunks; the
+%% remaining chunks are then rejected, which is the expected outcome.
+bg_mac_update(State, Data) ->
+    try crypto:mac_update(State, Data) of
+        _ -> ok
+    catch
+        error:{badarg, _, "Ref already finalized" ++ _} -> ok
+    end.
 
 %%%===================================================================
 %%% Algorithm helpers

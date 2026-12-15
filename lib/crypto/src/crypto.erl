@@ -1300,7 +1300,9 @@ Uses the [3-tuple style](`m:crypto#error_3tup`) for error handling.
 mac(Type, SubType, Key0, Data0) ->
     Key = iolist_to_binary(Key0),
     Data = iolist_to_binary(Data0),
-    ?nif_call(mac_nif(Type, alias(SubType,Key), Key, Data)).
+    Size = erlang:byte_size(Data),
+    Max = max_bytes(),
+    mac(Type, SubType, Key, Data, Size, Max).
 
 
 -doc """
@@ -1466,8 +1468,11 @@ See `mac_init/2` for examples on how to use this function.
                      when Data :: iodata(),
                           State0 :: mac_state(),
                           State :: mac_state().
-mac_update(Ref, Data) ->
-    ?nif_call(mac_update_nif(Ref, iolist_to_binary(Data))).
+mac_update(Ref, Data0) ->
+    Data = iolist_to_binary(Data0),
+    Size = byte_size(Data),
+    Max = max_bytes(),
+    mac_update(Ref, Data, Size, Max).
 
 
 
@@ -1529,7 +1534,21 @@ mac_finalN(Ref, MacLength) ->
 
 
 %%%----------------------------------------------------------------
-%%% NIFs for the functions above
+%%% Internal functions for the functions above
+
+mac(Type, SubType, Key, Data, Size, Max) when Size =< Max ->
+    ?nif_call(mac_nif(Type, alias(SubType, Key), Key, Data));
+mac(Type, SubType, Key, Data, Size, Max) ->
+    State0 = ?nif_call(mac_init_nif(Type, alias(SubType, Key), Key)),
+    State1 = mac_update(State0, Data, Size, Max),
+    mac_final(State1).
+
+mac_update(State, Data, Size, Max) when Size =< Max ->
+    ?nif_call(mac_update_nif(State, Data));
+mac_update(State0, Data, _Size, Max) ->
+    <<Increment:Max/binary, Rest/binary>> = Data,
+    State = ?nif_call(mac_update_nif(State0, Increment)),
+    mac_update(State, Rest, erlang:byte_size(Rest), Max).
 
 mac_nif(_Type, _SubType, _Key, _Data) -> ?nif_stub.
 

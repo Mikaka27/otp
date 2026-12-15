@@ -43,7 +43,7 @@ struct hmac_context
     HMAC_CTX* ctx;
 };
 
-static ErlNifResourceType* hmac_context_rtype;
+ErlNifResourceType* hmac_context_rtype;
 
 static void hmac_context_dtor(ErlNifEnv* env, struct hmac_context*);
 
@@ -84,133 +84,137 @@ ERL_NIF_TERM hmac_init(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 
     ASSERT(argc == 3);
 
-    if ((digp = get_digest_type(argv[1])) == NULL)
-        goto bad_arg;
-    if (!enif_inspect_binary(env, argv[2], &key))
-        goto bad_arg;
-    if (key.size > INT_MAX)
-        goto bad_arg;
-    if (DIGEST_FORBIDDEN_IN_FIPS(digp))
-        goto bad_arg;
-    if (digp->md.p == NULL)
-        goto err;
+    if ((digp = get_digest_type(argv[1])) == NULL) {
+        ret = EXCP_BADARG_N(env, 1, "Bad digest algorithm for HMAC");
+        goto out;
+    }
 
-    if ((obj = enif_alloc_resource(hmac_context_rtype, sizeof(struct hmac_context))) == NULL)
-        goto err;
+    if (!enif_inspect_binary(env, argv[2], &key)) {
+        ret = EXCP_BADARG_N(env, 2, "Bad key");
+        goto out;
+    }
+
+    if (key.size > INT_MAX) {
+        ret = EXCP_BADARG_N(env, 2, "Too long key");
+        goto out;
+    }
+
+    if (DIGEST_FORBIDDEN_IN_FIPS(digp)) {
+        ret = EXCP_NOTSUP_N(env, 1, "Digest algorithm for HMAC forbidden in FIPS");
+        goto out;
+    }
+
+    if (digp->md.p == NULL) {
+        ret = EXCP_NOTSUP_N(env, 1, "Unsupported digest algorithm");
+        goto out;
+    }
+
+    if ((obj = enif_alloc_resource(hmac_context_rtype, sizeof(struct hmac_context))) == NULL) {
+        ret = EXCP_ERROR(env, "Can't allocate hmac_context_rtype");
+        goto out;
+    }
     memset(obj, 0, sizeof(struct hmac_context));
 
-    if ((obj->ctx = HMAC_CTX_new()) == NULL)
-        goto err;
-    if ((obj->mtx = enif_mutex_create("crypto.hmac")) == NULL)
-        goto err;
+    if ((obj->ctx = HMAC_CTX_new()) == NULL) {
+        ret = EXCP_ERROR(env, "Can't create HMAC_CTX");
+        goto out;
+    }
+
+    if ((obj->mtx = enif_mutex_create("crypto.hmac")) == NULL) {
+        ret = EXCP_ERROR(env, "Can't create crypto.hmac mutex");
+        goto out;
+    }
 
 #if OPENSSL_VERSION_NUMBER >= PACKED_OPENSSL_VERSION_PLAIN(1,0,0)
     // Check the return value of HMAC_Init: it may fail in FIPS mode
     // for disabled algorithms
-    if (!HMAC_Init_ex(obj->ctx, key.data, (int)key.size, digp->md.p, NULL))
-        goto err;
+    if (!HMAC_Init_ex(obj->ctx, key.data, (int)key.size, digp->md.p, NULL)) {
+        ret = EXCP_ERROR(env, "Can't initialize HMAC_CTX");
+        goto out;
+    }
 #else
     // In ancient versions of OpenSSL, this was a void function.
     HMAC_Init_ex(obj->ctx, key.data, (int)key.size, digp->md.p, NULL);
 #endif
 
     ret = enif_make_resource(env, obj);
-    goto done;
 
- bad_arg:
-    return enif_make_badarg(env);
-
- err:
-    ret = atom_notsup;
-
- done:
+out:
     if (obj)
         enif_release_resource(obj);
     return ret;
 }
 
-ERL_NIF_TERM hmac_update(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
-{/* (Context, Data) */
+ERL_NIF_TERM hmac_update(ErlNifEnv* env, ERL_NIF_TERM state, struct hmac_context* obj,
+                             ERL_NIF_TERM data, int ref_arg_num, int text_arg_num)
+{
+    ErlNifBinary text;
     ERL_NIF_TERM ret;
-    ErlNifBinary data;
-    struct hmac_context *obj = NULL;
 
-    ASSERT(argc == 2);
+    if (!enif_inspect_binary(env, data, &text)) {
+        ret = EXCP_BADARG_N(env, text_arg_num, "Bad text");
+        goto out;
+    }
 
-    if (!enif_get_resource(env, argv[0], (ErlNifResourceType*)hmac_context_rtype, (void**)&obj))
-        goto bad_arg;
-    if (!enif_inspect_binary(env, argv[1], &data))
-        goto bad_arg;
-
-    if (!lock_or_reschedule(env, obj->mtx, "hmac_update", hmac_update, argc, argv, &ret))
-        return ret;
-    if (obj->finalized)
-        goto err;
+    enif_mutex_lock(obj->mtx);
+    if (obj->finalized) {
+        ret = EXCP_BADARG_N(env, ref_arg_num, "Ref already finalized");
+        goto unlock;
+    }
 
 #if OPENSSL_VERSION_NUMBER >= PACKED_OPENSSL_VERSION_PLAIN(1,0,0)
-    if (!HMAC_Update(obj->ctx, data.data, data.size))
-        goto err;
+    if (!HMAC_Update(obj->ctx, text.data, text.size)) {
+        ret = EXCP_ERROR(env, "Can't update HMAC_CTX");
+        goto unlock;
+    }
 #else
     // In ancient versions of OpenSSL, this was a void function.
-    HMAC_Update(obj->ctx, data.data, data.size);
+    HMAC_Update(obj->ctx, text.data, text.size);
 #endif
 
-    CONSUME_REDS(env,data);
-    ret = argv[0];
-    goto done;
+    CONSUME_REDS(env, text);
+    ret = state;
 
- bad_arg:
-    return enif_make_badarg(env);
-
- err:
-    ret = enif_make_badarg(env);
-
- done:
+unlock:
     enif_mutex_unlock(obj->mtx);
+
+out:
     return ret;
 }
 
-ERL_NIF_TERM hmac_final(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
-{/* (Context) */
+ERL_NIF_TERM hmac_final(ErlNifEnv* env, struct hmac_context* obj, int ref_arg_num)
+{
     ERL_NIF_TERM ret;
-    struct hmac_context* obj;
     unsigned char mac_buf[EVP_MAX_MD_SIZE];
     unsigned char * mac_bin;
     unsigned int mac_len;
 
-    ASSERT(argc == 1);
+    enif_mutex_lock(obj->mtx);
+    if (obj->finalized) {
+        ret = EXCP_BADARG_N(env, ref_arg_num, "Ref already finalized");
+        goto out;
+    }
 
-    if (!enif_get_resource(env, argv[0], (ErlNifResourceType*)hmac_context_rtype, (void**)&obj))
-        goto bad_arg;
-
-    if (!lock_or_reschedule(env, obj->mtx, "hmac_final", hmac_final, argc, argv, &ret))
-        return ret;
-    if (obj->finalized)
-        goto err;
-
-    obj->finalized = 1;
 #if OPENSSL_VERSION_NUMBER >= PACKED_OPENSSL_VERSION_PLAIN(1,0,0)
-    if (!HMAC_Final(obj->ctx, mac_buf, &mac_len))
-        goto err;
+    if (!HMAC_Final(obj->ctx, mac_buf, &mac_len)) {
+        ret = EXCP_ERROR(env, "Can't finalize HMAC_CTX");
+        goto out;
+    }
 #else
     // In ancient versions of OpenSSL, this was a void function.
     HMAC_Final(obj->ctx, mac_buf, &mac_len);
 #endif
 
-    if ((mac_bin = enif_make_new_binary(env, mac_len, &ret)) == NULL)
-        goto err;
+    if ((mac_bin = enif_make_new_binary(env, mac_len, &ret)) == NULL) {
+        ret = EXCP_ERROR(env, "Can't allocate mac_bin");
+        goto out;
+    }
 
     memcpy(mac_bin, mac_buf, mac_len);
-    goto done;
 
- bad_arg:
-    return enif_make_badarg(env);
-
- err:
-    ret = enif_make_badarg(env);
-
- done:
+out:
     enif_mutex_unlock(obj->mtx);
+
     return ret;
 }
 

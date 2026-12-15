@@ -49,6 +49,8 @@ struct mac_type_t {
 #endif
 };
 
+struct mac_context;
+
 /* masks in the flags field if mac_type_t */
 #define NO_FIPS_MAC 1
 
@@ -114,14 +116,11 @@ static struct mac_type_t mac_types[] =
 struct mac_type_t* get_mac_type(ERL_NIF_TERM type, size_t key_len);
 struct mac_type_t* get_mac_type_no_key(ERL_NIF_TERM type);
 
-static ERL_NIF_TERM mac_one_time(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
-
-static ERL_NIF_TERM mac_update(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
-
 #if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
-static ERL_NIF_TERM mac_final(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]);
+static ERL_NIF_TERM mac_update(ErlNifEnv *env, ERL_NIF_TERM state, struct mac_context *obj,
+                               ERL_NIF_TERM data, int ref_arg_num, int text_arg_num);
+static ERL_NIF_TERM mac_final(ErlNifEnv *env, struct mac_context *obj, int ref_arg_num);
 #endif
-
 
 /********************************
  Support functions for type array
@@ -190,28 +189,6 @@ struct mac_type_t* get_mac_type_no_key(ERL_NIF_TERM type)
  *
  ******************************************************************/
 ERL_NIF_TERM mac_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
-{/* (MacType, SubType, Key, Text) */
-    ErlNifBinary  text;
-
-    if (!enif_inspect_binary(env, argv[3], &text))
-        return EXCP_BADARG_N(env, 3, "Bad text");
-
-    if (text.size > INT_MAX)
-        return EXCP_BADARG_N(env, 3, "Too long text");
-
-    /* Run long jobs on a dirty scheduler to not block the current emulator thread */
-    if (text.size > MAX_BYTES_TO_NIF) {
-        return enif_schedule_nif(env, "mac_one_time",
-                                 ERL_NIF_DIRTY_JOB_CPU_BOUND,
-                                 mac_one_time, argc, argv);
-    }
-
-    return mac_one_time(env, argc, argv);
-}
-
-
-
-static ERL_NIF_TERM mac_one_time(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {/* (MacType, SubType, Key, Text) */
 
     struct mac_type_t *macp;
@@ -574,11 +551,14 @@ ERL_NIF_TERM mac_init_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {/* (MacType, SubType, Key) */
 
 #if ! defined(HAS_EVP_PKEY_CTX) && ! defined(HAS_3_0_API)
-    /* Only realy low-level available */
-    if (argv[0] != atom_hmac)
-        return EXCP_NOTSUP_N(env, 0, "Unsupported mac algorithm");
-
-    return hmac_init(env, argc, argv);
+    /* Only really low-level available */
+    if (argv[0] == atom_hmac)
+        return hmac_init(env, argc, argv);
+# if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    if (argv[0] == atom_cmac)
+        return cmac_init(env, argc, argv);
+# endif
+    return EXCP_NOTSUP_N(env, 0, "Unsupported mac algorithm");
 
 #else
     /* EVP_PKEY_CTX is available or even the 3.0 API */
@@ -595,6 +575,15 @@ ERL_NIF_TERM mac_init_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
     /* EVP_PKEY_CTX is available */
     const EVP_MD *md = NULL;
     EVP_PKEY *pkey = NULL;
+# endif
+
+# if DISABLE_EVP_HMAC
+    if (argv[0] == atom_hmac)
+        return hmac_init(env, argc, argv);
+# endif
+# if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    if (argv[0] == atom_cmac)
+        return cmac_init(env, argc, argv);
 # endif
 
     /*---------------------------------
@@ -817,128 +806,150 @@ ERL_NIF_TERM mac_init_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 #endif
 }
 
+#if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
+static ERL_NIF_TERM mac_update(ErlNifEnv *env, ERL_NIF_TERM state, struct mac_context *obj,
+                               ERL_NIF_TERM data, int ref_arg_num, int text_arg_num)
+{
+    ErlNifBinary text;
+    ERL_NIF_TERM ret;
+
+    if (!enif_inspect_binary(env, data, &text)) {
+        ret = EXCP_BADARG_N(env, text_arg_num, "Bad text");
+        goto out;
+    }
+
+    enif_mutex_lock(obj->mtx);
+    if (obj->finalized) {
+        ret = EXCP_BADARG_N(env, ref_arg_num, "Ref already finalized");
+        goto unlock;
+    }
+
+# if defined(HAS_3_0_API)
+    if (!EVP_MAC_update(obj->ctx, text.data, text.size)) {
+# else
+    if (EVP_DigestSignUpdate(obj->ctx, text.data, text.size) != 1) {
+# endif
+        ret = EXCP_ERROR(env, "mac update");
+        goto unlock;
+    }
+
+    CONSUME_REDS(env, text);
+    ret = state;
+
+unlock:
+    enif_mutex_unlock(obj->mtx);
+
+out:
+    return ret;
+}
+#endif
 
 
 ERL_NIF_TERM mac_update_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {/* (Ref, Text) */
-    ErlNifBinary  text;
+#if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
+    struct mac_context* obj = NULL;
+#endif
+#if !defined(HAS_EVP_PKEY_CTX) || DISABLE_EVP_HMAC
+    struct hmac_context* hmac_obj = NULL;
+#endif
+#if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    struct cmac_context* cmac_obj = NULL;
+#endif
 
-    if (!enif_inspect_binary(env, argv[1], &text))
-        return EXCP_BADARG_N(env, 1, "Bad text");
+    ASSERT(argc == 2);
 
-    if (text.size > INT_MAX)
-        return EXCP_BADARG_N(env, 1, "Too long text");
+#if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)mac_context_rtype, (void**)&obj))
+        return mac_update(env, argv[0], obj, argv[1], 0, 1);
+#endif
+#if !defined(HAS_EVP_PKEY_CTX) || DISABLE_EVP_HMAC
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)hmac_context_rtype, (void**)&hmac_obj))
+        return hmac_update(env, argv[0], hmac_obj, argv[1], 0, 1);
+#endif
+#if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)cmac_context_rtype, (void**)&cmac_obj))
+        return cmac_update(env, argv[0], cmac_obj, argv[1], 0, 1);
+#endif
 
-    /* Run long jobs on a dirty scheduler to not block the current emulator thread */
-    if (text.size > MAX_BYTES_TO_NIF) {
-        return enif_schedule_nif(env, "mac_update",
-                                 ERL_NIF_DIRTY_JOB_CPU_BOUND,
-                                 mac_update, argc, argv);
-    }
-
-    return mac_update(env, argc, argv);
+    return EXCP_BADARG_N(env, 0, "Bad ref");
 }
 
-
-static ERL_NIF_TERM mac_update(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
-{/* (Ref, Text) */
 #if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
-    struct mac_context *obj = NULL;
-    ErlNifBinary text;
+static ERL_NIF_TERM mac_final(ErlNifEnv* env, struct mac_context* obj, int ref_arg_num)
+{
+    size_t size;
+    ErlNifBinary ret_bin;
     ERL_NIF_TERM ret;
 
-    if (!enif_get_resource(env, argv[0], (ErlNifResourceType*)mac_context_rtype, (void**)&obj))
-        assign_goto(ret, out, EXCP_BADARG_N(env, 0, "Bad ref"));
-
-    if (!enif_inspect_binary(env, argv[1], &text))
-        assign_goto(ret, out, EXCP_BADARG_N(env, 1, "Bad text"));
-
-    if (!lock_or_reschedule(env, obj->mtx, "mac_update", mac_update, argc, argv, &ret))
+    enif_mutex_lock(obj->mtx);
+    if (obj->finalized) {
+        ret = EXCP_BADARG_N(env, ref_arg_num, "Ref already finalized");
         goto out;
-
-    if (obj->finalized)
-        assign_goto(ret, unlock, EXCP_BADARG_N(env, 0, "Ref already finalized"));
+    }
 
 # if defined(HAS_3_0_API)
-    if (!EVP_MAC_update(obj->ctx, text.data, text.size))
+    if (!EVP_MAC_final(obj->ctx, NULL, &size, 0)) {
 # else
-    if (EVP_DigestSignUpdate(obj->ctx, text.data, text.size) != 1)
+    if (EVP_DigestSignFinal(obj->ctx, NULL, &size) != 1) {
 # endif
-        assign_goto(ret, unlock, EXCP_ERROR(env, "mac update"));
+        ret = EXCP_ERROR(env, "Can't get sign size");
+        goto out;
+    }
+   
+    if (!enif_alloc_binary(size, &ret_bin)) {
+        ret = EXCP_ERROR(env, "Alloc binary");
+        goto out;
+    }
 
-    CONSUME_REDS(env, text);
-    ret = argv[0];
+    // Set before finalizing, so an error after disallows further use
+    obj->finalized = 1;
+# if defined(HAS_3_0_API)
+    if (!EVP_MAC_final(obj->ctx, ret_bin.data, &size, size)) {
+# else
+    if (EVP_DigestSignFinal(obj->ctx, ret_bin.data, &size) != 1) {
+# endif
+        enif_release_binary(&ret_bin);
+        ret = EXCP_ERROR(env, "Signing");
+        goto out;
+    }
 
-unlock:
-    enif_mutex_unlock(obj->mtx);
+    ret = enif_make_binary(env, &ret_bin);
 
 out:
+    enif_mutex_unlock(obj->mtx);
+
     return ret;
-
-#else
-    return hmac_update(env, argc, argv);
-#endif
 }
-
-
+#endif
 
 ERL_NIF_TERM mac_final_nif(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {/* (Ref) */
 #if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
-    return mac_final(env, argc, argv);
-#else
-    return hmac_final(env, argc, argv);
+    struct mac_context* obj = NULL;
 #endif
-}
+#if !defined(HAS_EVP_PKEY_CTX) || DISABLE_EVP_HMAC
+    struct hmac_context* hmac_obj = NULL;
+#endif
+#if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    struct cmac_context* cmac_obj = NULL;
+#endif
+
+    ASSERT(argc == 1);
 
 #if defined(HAS_EVP_PKEY_CTX) || defined(HAS_3_0_API)
-static ERL_NIF_TERM mac_final(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
-{
-    struct mac_context *obj;
-    size_t size;
-    ErlNifBinary ret_bin;
-    int ret_bin_alloc = 0;
-    ERL_NIF_TERM ret;
-    
-    if (!enif_get_resource(env, argv[0], (ErlNifResourceType*)mac_context_rtype, (void**)&obj))
-        assign_goto(ret, out, EXCP_BADARG_N(env, 0, "Bad ref"));
-
-    if (!lock_or_reschedule(env, obj->mtx, "mac_final", mac_final, argc, argv, &ret))
-        goto out;
-
-    if (obj->finalized)
-        assign_goto(ret, unlock, EXCP_BADARG_N(env, 0, "Ref already finalized"));
-
-# if defined(HAS_3_0_API)
-    if (!EVP_MAC_final(obj->ctx, NULL, &size, 0))
-# else
-    if (EVP_DigestSignFinal(obj->ctx, NULL, &size) != 1)
-# endif
-        assign_goto(ret, unlock, EXCP_ERROR(env, "Can't get sign size"));
-   
-    if (!enif_alloc_binary(size, &ret_bin))
-        assign_goto(ret, unlock, EXCP_ERROR(env, "Alloc binary"));
-    ret_bin_alloc = 1;
-
-    /* Set before finalizing, so an error after disallows further use */
-    obj->finalized = 1;
-# if defined(HAS_3_0_API)
-    if (!EVP_MAC_final(obj->ctx, ret_bin.data, &size, size))
-# else
-    if (EVP_DigestSignFinal(obj->ctx, ret_bin.data, &size) != 1)
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)mac_context_rtype, (void**)&obj))
+        return mac_final(env, obj, 0);
 #endif
-        assign_goto(ret, unlock, EXCP_ERROR(env, "Signing"));
- 
-    ret = enif_make_binary(env, &ret_bin);
-    ret_bin_alloc = 0;
+#if !defined(HAS_EVP_PKEY_CTX) || DISABLE_EVP_HMAC
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)hmac_context_rtype, (void**)&hmac_obj))
+        return hmac_final(env, hmac_obj, 0);
+#endif
+#if defined(HAVE_CMAC) && !defined(HAVE_EVP_PKEY_new_CMAC_key)
+    if (enif_get_resource(env, argv[0], (ErlNifResourceType*)cmac_context_rtype, (void**)&cmac_obj))
+        return cmac_final(env, cmac_obj, 0);
+#endif
 
-unlock:
-    enif_mutex_unlock(obj->mtx);
-
-out:
-    if (ret_bin_alloc)
-        enif_release_binary(&ret_bin);
-    return ret;
+    return EXCP_BADARG_N(env, 0, "Bad ref");
 }
-#endif
 
